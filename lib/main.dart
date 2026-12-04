@@ -11,6 +11,10 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:fl_chart/fl_chart.dart';
 import 'package:share_plus/share_plus.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
+
+import 'supabase_config.dart';
+import 'supabase_repository.dart';
 
 // ── Top-level para compute() ──────────────────────────────────────────────
 String _encodeJson(Map<String, dynamic> data) =>
@@ -18,6 +22,10 @@ String _encodeJson(Map<String, dynamic> data) =>
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  await Supabase.initialize(
+    url: supabaseUrl,
+    publishableKey: supabasePublishableKey,
+  );
   runApp(const VeroIonApp());
 }
 
@@ -48,8 +56,6 @@ class DBHelper {
     return _db!;
   }
 
-  static Future<int> insertUser(Map<String, dynamic> m) async =>
-      (await db).insert('users', m);
   static Future<Map<String, dynamic>?> getUser(
       String email, String pass) async {
     var r = await (await db)
@@ -57,64 +63,67 @@ class DBHelper {
     return r.isNotEmpty ? r.first : null;
   }
 
-  static Future<List<Map<String, dynamic>>> getPonds(int userId) async =>
-      (await db).query('ponds', where: 'userId=?', whereArgs: [userId]);
-  static Future<int> insertPond(Map<String, dynamic> m) async =>
-      (await db).insert('ponds', m);
-  static Future<int> insertMed(Map<String, dynamic> m) async =>
-      (await db).insert('meds', m);
-  static Future<List<Map<String, dynamic>>> getMeds(int pondId) async =>
-      (await db).query('meds',
+  static Future<bool> hasLegacyAccount(String email) async {
+    final users = await (await db).query(
+      'users',
+      columns: ['id'],
+      where: 'email=?',
+      whereArgs: [email],
+      limit: 1,
+    );
+    return users.isNotEmpty;
+  }
+
+  static Future<LegacyData?> getLegacyDataByEmail(String email) async {
+    final database = await db;
+    final users = await database.query(
+      'users',
+      where: 'email=?',
+      whereArgs: [email],
+      limit: 1,
+    );
+    if (users.isEmpty) return null;
+
+    final user = users.first;
+    final userId = user['id'] as int;
+    final ponds = await database.query(
+      'ponds',
+      where: 'userId=?',
+      whereArgs: [userId],
+    );
+    final pondIds = ponds.map((pond) => pond['id'] as int).toList();
+    final meds = pondIds.isEmpty
+        ? <Map<String, dynamic>>[]
+        : await database.query(
+            'meds',
+            where: 'pondId IN (${List.filled(pondIds.length, '?').join(',')})',
+            whereArgs: pondIds,
+          );
+    return LegacyData(user, ponds, meds);
+  }
+
+  static Future<void> removeLegacyData(int userId) async {
+    final database = await db;
+    await database.transaction((txn) async {
+      final ponds = await txn.query(
+        'ponds',
+        columns: ['id'],
+        where: 'userId=?',
+        whereArgs: [userId],
+      );
+      for (final pond in ponds) {
+        await txn.delete(
+          'meds',
           where: 'pondId=?',
-          whereArgs: [pondId],
-          orderBy: 'id DESC',
-          limit: 50);
-
-  // ── BACKUP / RESTORE ────────────────────────────────────────────────────────
-
-  /// Exporta TODOS los datos (users, ponds, meds) a un Map JSON
-  static Future<Map<String, dynamic>> exportAllData() async {
-    final d = await db;
-    final users = await d.query('users');
-    final ponds = await d.query('ponds');
-    final meds = await d.query('meds');
-    return {
-      'version': 2,
-      'exportedAt': DateTime.now().toIso8601String(),
-      'app': 'VERO ION · UNAD ECBTI',
-      'users': users,
-      'ponds': ponds,
-      'meds': meds,
-    };
+          whereArgs: [pond['id']],
+        );
+      }
+      await txn.delete('ponds', where: 'userId=?', whereArgs: [userId]);
+      await txn.delete('users', where: 'id=?', whereArgs: [userId]);
+    });
   }
 
-  /// Importa datos desde un Map JSON. Usa INSERT OR IGNORE para no duplicar.
-  static Future<_ImportResult> importData(Map<String, dynamic> json) async {
-    final d = await db;
-    int usersOk = 0, pondsOk = 0, medsOk = 0;
-    final batch = d.batch();
-
-    for (final u in (json['users'] as List? ?? [])) {
-      batch.insert('users', Map<String, dynamic>.from(u as Map),
-          conflictAlgorithm: ConflictAlgorithm.ignore);
-      usersOk++;
-    }
-    for (final p2 in (json['ponds'] as List? ?? [])) {
-      batch.insert('ponds', Map<String, dynamic>.from(p2 as Map),
-          conflictAlgorithm: ConflictAlgorithm.ignore);
-      pondsOk++;
-    }
-    for (final m in (json['meds'] as List? ?? [])) {
-      batch.insert('meds', Map<String, dynamic>.from(m as Map),
-          conflictAlgorithm: ConflictAlgorithm.ignore);
-      medsOk++;
-    }
-    await batch.commit(noResult: true);
-    return _ImportResult(usersOk, pondsOk, medsOk);
-  }
-
-  /// Guarda el JSON en /Documents/vero_ion_backup_<fecha>.json y devuelve la ruta
-  /// Usa compute() para no bloquear el hilo UI con el encoding JSON
+  /// Guarda el JSON en /Documents/vero_ion_backup_<fecha>.json y devuelve la ruta.
   static Future<String> saveBackupFile(Map<String, dynamic> data) async {
     final dir = await getApplicationDocumentsDirectory();
     final now = DateTime.now();
@@ -129,9 +138,41 @@ class DBHelper {
   }
 }
 
-class _ImportResult {
-  final int users, ponds, meds;
-  const _ImportResult(this.users, this.ponds, this.meds);
+class LegacyData {
+  final Map<String, dynamic> user;
+  final List<Map<String, dynamic>> ponds;
+  final List<Map<String, dynamic>> meds;
+
+  const LegacyData(this.user, this.ponds, this.meds);
+}
+
+Future<Map<String, dynamic>> _loadAppUser(User authUser) async {
+  final email = (authUser.email ?? '').trim().toLowerCase();
+  var profile = await SupabaseRepository.getProfile(authUser.id);
+  final legacy = await DBHelper.getLegacyDataByEmail(email);
+
+  if (profile['legacy_imported_at'] == null) {
+    if (legacy != null) {
+      await SupabaseRepository.migrateLegacyData(
+        userId: authUser.id,
+        ponds: legacy.ponds,
+        measurements: legacy.meds,
+      );
+    }
+    await SupabaseRepository.markLegacyDataImported(authUser.id);
+  }
+
+  if (legacy != null) {
+    await DBHelper.removeLegacyData(legacy.user['id'] as int);
+  }
+
+  profile = await SupabaseRepository.getProfile(authUser.id);
+  return {
+    'id': authUser.id,
+    'nombre': profile['full_name'],
+    'email': authUser.email,
+    'finca': profile['farm_name'],
+  };
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -453,26 +494,140 @@ class _LoginScreenState extends State<LoginScreen> {
     super.dispose();
   }
 
+  Future<String?> _requestCloudPassword() async {
+    final passwordController = TextEditingController();
+    final confirmationController = TextEditingController();
+    final formKey = GlobalKey<FormState>();
+    try {
+      return await showDialog<String>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('Actualiza tu contraseña'),
+          content: Form(
+            key: formKey,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextFormField(
+                  controller: passwordController,
+                  obscureText: true,
+                  decoration:
+                      const InputDecoration(labelText: 'Nueva contraseña'),
+                  validator: (value) => (value ?? '').length < 6
+                      ? 'Usa al menos 6 caracteres'
+                      : null,
+                ),
+                TextFormField(
+                  controller: confirmationController,
+                  obscureText: true,
+                  decoration: const InputDecoration(
+                      labelText: 'Confirma la nueva contraseña'),
+                  validator: (value) => value != passwordController.text
+                      ? 'Las contraseñas no coinciden'
+                      : null,
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('Cancelar'),
+            ),
+            ElevatedButton(
+              onPressed: () {
+                if (formKey.currentState!.validate()) {
+                  Navigator.pop(dialogContext, passwordController.text);
+                }
+              },
+              child: const Text('Continuar'),
+            ),
+          ],
+        ),
+      );
+    } finally {
+      passwordController.dispose();
+      confirmationController.dispose();
+    }
+  }
+
   Future<void> _login() async {
     if (!_formKey.currentState!.validate()) return;
     FocusScope.of(context).unfocus();
     setState(() => _loading = true);
     try {
-      final user = await DBHelper.getUser(emailC.text.trim(), passC.text);
-      if (!mounted) return;
-      if (user != null) {
-        Navigator.pushReplacement(
-          context,
-          MaterialPageRoute(builder: (_) => PondsScreen(user: user)),
+      final email = emailC.text.trim().toLowerCase();
+      final password = passC.text;
+      User? authUser;
+
+      try {
+        final response = await Supabase.instance.client.auth
+            .signInWithPassword(email: email, password: password);
+        authUser = response.user;
+      } on AuthException catch (error) {
+        if (error.code != 'invalid_credentials') rethrow;
+
+        final legacyUser = await DBHelper.getUser(email, password);
+        if (legacyUser == null) {
+          throw const FormatException('Email o contraseña incorrectos');
+        }
+
+        var cloudPassword = password;
+        if (cloudPassword.length < 6) {
+          final updatedPassword = await _requestCloudPassword();
+          if (updatedPassword == null) return;
+          cloudPassword = updatedPassword;
+          passC.text = updatedPassword;
+        }
+
+        final migrated = await Supabase.instance.client.auth.signUp(
+          email: email,
+          password: cloudPassword,
+          data: {
+            'full_name': legacyUser['nombre'],
+            'farm_name': legacyUser['finca'],
+          },
         );
-      } else {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Email o contraseña incorrectos'),
-            backgroundColor: Colors.redAccent,
-          ),
-        );
+        if (migrated.session == null) {
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(
+                content: Text(
+                    'Supabase aún exige confirmación. Desactiva “Confirm email” en Authentication > Providers > Email.'),
+                backgroundColor: kTealDark,
+              ),
+            );
+          }
+          return;
+        }
+        authUser = migrated.user;
       }
+
+      if (authUser == null) {
+        throw StateError('Supabase no devolvió el usuario autenticado.');
+      }
+      final user = await _loadAppUser(authUser);
+      if (!mounted) return;
+      Navigator.pushReplacement(
+        context,
+        MaterialPageRoute(builder: (_) => PondsScreen(user: user)),
+      );
+    } catch (error) {
+      if (!mounted) return;
+      final message = error is AuthException &&
+              error.code == 'email_not_confirmed'
+          ? 'Desactiva “Confirm email” en Authentication > Providers > Email.'
+          : error is AuthException
+              ? error.message
+              : error is FormatException
+                  ? error.message
+                  : error.toString();
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('No se pudo iniciar sesión: $message'),
+          backgroundColor: Colors.redAccent,
+        ),
+      );
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -719,8 +874,8 @@ class _RegisterScreenState extends State<RegisterScreen> {
                             : Icons.visibility_off_outlined),
                       ),
                     ),
-                    validator: (value) => (value ?? '').length < 4
-                        ? 'Usa al menos 4 caracteres'
+                    validator: (value) => (value ?? '').length < 6
+                        ? 'Usa al menos 6 caracteres'
                         : null,
                   ),
                   const SizedBox(height: 12),
@@ -749,27 +904,56 @@ class _RegisterScreenState extends State<RegisterScreen> {
                               FocusScope.of(context).unfocus();
                               setState(() => _loading = true);
                               try {
-                                await DBHelper.insertUser({
-                                  'nombre': n.text.trim(),
-                                  'email': e.text.trim().toLowerCase(),
-                                  'pass': pC.text,
-                                  'finca': f.text.trim(),
-                                });
-                                if (!mounted) return;
+                                final email = e.text.trim().toLowerCase();
+                                if (await DBHelper.hasLegacyAccount(email)) {
+                                  if (!context.mounted) return;
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    const SnackBar(
+                                      content: Text(
+                                          'Esta cuenta ya existe en este dispositivo. Ingresa con su contraseña actual para migrarla.'),
+                                      backgroundColor: Colors.orange,
+                                    ),
+                                  );
+                                  return;
+                                }
+                                final response =
+                                    await Supabase.instance.client.auth.signUp(
+                                  email: email,
+                                  password: pC.text,
+                                  data: {
+                                    'full_name': n.text.trim(),
+                                    'farm_name': f.text.trim(),
+                                  },
+                                );
+                                if (!context.mounted) return;
+                                if (response.session != null &&
+                                    response.user != null) {
+                                  final user =
+                                      await _loadAppUser(response.user!);
+                                  if (!context.mounted) return;
+                                  Navigator.pushAndRemoveUntil(
+                                    context,
+                                    MaterialPageRoute(
+                                        builder: (_) =>
+                                            PondsScreen(user: user)),
+                                    (route) => false,
+                                  );
+                                  return;
+                                }
                                 ScaffoldMessenger.of(context).showSnackBar(
                                   const SnackBar(
                                     content: Text(
-                                        'Cuenta creada. Ya puedes ingresar'),
+                                        'Supabase aún exige confirmación. Desactiva “Confirm email” en Authentication > Providers > Email.'),
                                     backgroundColor: kTealDark,
                                   ),
                                 );
                                 Navigator.pop(context);
-                              } catch (_) {
-                                if (!mounted) return;
+                              } catch (error) {
+                                if (!context.mounted) return;
                                 ScaffoldMessenger.of(context).showSnackBar(
-                                  const SnackBar(
-                                    content:
-                                        Text('El email ya esta registrado'),
+                                  SnackBar(
+                                    content: Text(
+                                        'No se pudo crear la cuenta: $error'),
                                     backgroundColor: Colors.redAccent,
                                   ),
                                 );
@@ -835,13 +1019,14 @@ class _PondsScreenState extends State<PondsScreen> {
   Future<void> load() async {
     if (mounted) setState(() => _loading = true);
     try {
-      final loaded = await DBHelper.getPonds(widget.user['id'] as int);
+      final loaded =
+          await SupabaseRepository.getPonds(widget.user['id'] as String);
       if (mounted) setState(() => ponds = loaded);
-    } catch (_) {
+    } catch (error) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('No se pudieron cargar los estanques'),
+          SnackBar(
+            content: Text('No se pudieron cargar los estanques: $error'),
             backgroundColor: Colors.redAccent,
           ),
         );
@@ -856,8 +1041,7 @@ class _PondsScreenState extends State<PondsScreen> {
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('Cerrar sesion'),
-        content:
-            const Text('Tus datos quedaran guardados en este dispositivo.'),
+        content: const Text('Tus datos quedarán guardados en la nube.'),
         actions: [
           TextButton(
               onPressed: () => Navigator.pop(ctx, false),
@@ -871,11 +1055,75 @@ class _PondsScreenState extends State<PondsScreen> {
       ),
     );
     if (confirmed != true || !mounted) return;
-    Navigator.pushAndRemoveUntil(
-      context,
-      MaterialPageRoute(builder: (_) => const LoginScreen()),
-      (route) => false,
+    try {
+      await Supabase.instance.client.auth.signOut();
+      if (!mounted) return;
+      Navigator.pushAndRemoveUntil(
+        context,
+        MaterialPageRoute(builder: (_) => const LoginScreen()),
+        (route) => false,
+      );
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('No se pudo cerrar sesión: $error')),
+      );
+    }
+  }
+
+  Future<void> _confirmDeletePond(Map<String, dynamic> pond) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Eliminar estanque'),
+        content: Text(
+          '¿Eliminar "${pond['nombre']}"? También se borrarán todas sus '
+          'mediciones. Esta acción no se puede deshacer.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancelar'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            style: TextButton.styleFrom(foregroundColor: Colors.redAccent),
+            child: const Text('Eliminar'),
+          ),
+        ],
+      ),
     );
+    if (confirmed != true || !mounted) return;
+
+    try {
+      final deleted = await SupabaseRepository.deletePondAndMeasurements(
+        pond['id'] as String,
+        widget.user['id'] as String,
+      );
+      if (!mounted) return;
+      if (deleted == 0) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+              content: Text('No se encontró el estanque para eliminar')),
+        );
+        await load();
+        return;
+      }
+
+      setState(() {
+        ponds = ponds.where((item) => item['id'] != pond['id']).toList();
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Estanque y mediciones eliminados'),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('No se pudo eliminar el estanque: $e')),
+      );
+    }
   }
 
   @override
@@ -977,89 +1225,114 @@ class _PondsScreenState extends State<PondsScreen> {
                                 : pez.contains('Tilapia')
                                     ? Icons.water
                                     : Icons.phishing;
-                        return GestureDetector(
-                          onTap: () => Navigator.push(
-                              context,
-                              MaterialPageRoute(
-                                  builder: (_) => VeroDashboard(
-                                      pond: pond,
-                                      user: widget.user,
-                                      ble: _ble))).then((_) => load()),
-                          child: Container(
-                            margin: const EdgeInsets.only(bottom: 12),
-                            decoration: BoxDecoration(
-                              color: kWhite,
-                              borderRadius: BorderRadius.circular(20),
-                              boxShadow: [
-                                BoxShadow(
-                                    color: Colors.black.withValues(alpha: 0.08),
-                                    blurRadius: 8,
-                                    offset: const Offset(0, 3))
-                              ],
-                            ),
-                            child: Row(
-                              children: [
-                                Container(
-                                  width: 64,
-                                  height: 80,
-                                  decoration: BoxDecoration(
-                                    color: speciesColor,
-                                    borderRadius: const BorderRadius.only(
-                                        topLeft: Radius.circular(20),
-                                        bottomLeft: Radius.circular(20)),
-                                  ),
-                                  child: Icon(speciesIcon,
-                                      color: Colors.white, size: 30),
-                                ),
-                                const SizedBox(width: 16),
-                                Expanded(
-                                  child: Padding(
-                                    padding: const EdgeInsets.symmetric(
-                                        vertical: 14),
-                                    child: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: [
-                                        Text(pond['nombre'] as String,
-                                            style: const TextStyle(
-                                                fontWeight: FontWeight.bold,
-                                                color: kNavy,
-                                                fontSize: 15)),
-                                        const SizedBox(height: 4),
-                                        Row(children: [
-                                          Container(
-                                              padding:
-                                                  const EdgeInsets.symmetric(
-                                                      horizontal: 8,
-                                                      vertical: 2),
-                                              decoration: BoxDecoration(
-                                                  color: speciesColor
-                                                      .withValues(alpha: 0.12),
-                                                  borderRadius:
-                                                      BorderRadius.circular(
-                                                          20)),
-                                              child: Text(pez,
-                                                  style: TextStyle(
-                                                      color: speciesColor,
-                                                      fontSize: 10,
-                                                      fontWeight:
-                                                          FontWeight.bold))),
-                                          const SizedBox(width: 8),
-                                          Text('${pond['cantidad']} peces',
-                                              style: const TextStyle(
-                                                  color: kNavyDark,
-                                                  fontSize: 11)),
-                                        ]),
-                                      ],
+                        return Container(
+                          margin: const EdgeInsets.only(bottom: 12),
+                          decoration: BoxDecoration(
+                            color: kWhite,
+                            borderRadius: BorderRadius.circular(20),
+                            boxShadow: [
+                              BoxShadow(
+                                  color: Colors.black.withValues(alpha: 0.08),
+                                  blurRadius: 8,
+                                  offset: const Offset(0, 3))
+                            ],
+                          ),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: GestureDetector(
+                                  behavior: HitTestBehavior.opaque,
+                                  onTap: () => Navigator.push(
+                                    context,
+                                    MaterialPageRoute(
+                                      builder: (_) => VeroDashboard(
+                                        pond: pond,
+                                        user: widget.user,
+                                        ble: _ble,
+                                      ),
                                     ),
+                                  ).then((_) => load()),
+                                  child: Row(
+                                    children: [
+                                      Container(
+                                        width: 64,
+                                        height: 80,
+                                        decoration: BoxDecoration(
+                                          color: speciesColor,
+                                          borderRadius: const BorderRadius.only(
+                                              topLeft: Radius.circular(20),
+                                              bottomLeft: Radius.circular(20)),
+                                        ),
+                                        child: Icon(speciesIcon,
+                                            color: Colors.white, size: 30),
+                                      ),
+                                      const SizedBox(width: 16),
+                                      Expanded(
+                                        child: Padding(
+                                          padding: const EdgeInsets.symmetric(
+                                              vertical: 14),
+                                          child: Column(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.start,
+                                            children: [
+                                              Text(pond['nombre'] as String,
+                                                  style: const TextStyle(
+                                                      fontWeight:
+                                                          FontWeight.bold,
+                                                      color: kNavy,
+                                                      fontSize: 15)),
+                                              const SizedBox(height: 4),
+                                              Row(children: [
+                                                Container(
+                                                    padding: const EdgeInsets
+                                                        .symmetric(
+                                                        horizontal: 8,
+                                                        vertical: 2),
+                                                    decoration: BoxDecoration(
+                                                        color: speciesColor
+                                                            .withValues(
+                                                                alpha: 0.12),
+                                                        borderRadius:
+                                                            BorderRadius
+                                                                .circular(20)),
+                                                    child: Text(pez,
+                                                        style: TextStyle(
+                                                            color: speciesColor,
+                                                            fontSize: 10,
+                                                            fontWeight:
+                                                                FontWeight
+                                                                    .bold))),
+                                                const SizedBox(width: 8),
+                                                Text(
+                                                    '${pond['cantidad']} peces',
+                                                    style: const TextStyle(
+                                                        color: kNavyDark,
+                                                        fontSize: 11)),
+                                              ]),
+                                            ],
+                                          ),
+                                        ),
+                                      ),
+                                      const Padding(
+                                        padding: EdgeInsets.only(right: 8),
+                                        child: Icon(
+                                          Icons.chevron_right,
+                                          color: kNavyDark,
+                                        ),
+                                      ),
+                                    ],
                                   ),
                                 ),
-                                const Padding(
-                                    padding: EdgeInsets.only(right: 12),
-                                    child: Icon(Icons.chevron_right,
-                                        color: kNavyDark)),
-                              ],
-                            ),
+                              ),
+                              IconButton(
+                                tooltip: 'Eliminar ${pond['nombre']}',
+                                onPressed: () => _confirmDeletePond(pond),
+                                icon: const Icon(
+                                  Icons.delete_outline,
+                                  color: Colors.redAccent,
+                                ),
+                              ),
+                            ],
                           ),
                         );
                       },
@@ -1146,16 +1419,30 @@ class _PondsScreenState extends State<PondsScreen> {
                     );
                     return;
                   }
-                  await DBHelper.insertPond({
-                    'userId': widget.user['id'],
-                    'nombre': nombre.isEmpty ? 'Estanque $pezSel' : nombre,
-                    'pez': pezSel,
-                    'cantidad': cantidad,
-                    'createdAt': DateTime.now().toIso8601String()
-                  });
+                  try {
+                    await SupabaseRepository.insertPond(
+                      widget.user['id'] as String,
+                      {
+                        'nombre': nombre.trim().isEmpty
+                            ? 'Estanque $pezSel'
+                            : nombre.trim(),
+                        'pez': pezSel,
+                        'cantidad': cantidad,
+                      },
+                    );
+                  } catch (error) {
+                    if (!mounted) return;
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        content: Text('No se pudo crear el estanque: $error'),
+                        backgroundColor: Colors.redAccent,
+                      ),
+                    );
+                    return;
+                  }
                   if (!mounted) return;
                   Navigator.pop(ctx);
-                  load();
+                  await load();
                 },
                 child: const Text('Crear'),
               ),
@@ -1178,6 +1465,8 @@ class VeroDashboard extends StatefulWidget {
 }
 
 class _VeroDashboardState extends State<VeroDashboard> {
+  static const bool _showPhMeasurementCard = false;
+
   // ── Estado de medición (específico de este estanque) ──────────────────────
   StreamSubscription<String>? _dataSub;
   String valor = '--';
@@ -1186,7 +1475,6 @@ class _VeroDashboardState extends State<VeroDashboard> {
   String temp = '--';
   String modo = 'PH';
   List<Map<String, dynamic>> historial = [];
-  bool verGraficoPH = true;
   bool verDebug = false;
   int taps = 0;
   bool _midiendo = false;
@@ -1274,10 +1562,19 @@ class _VeroDashboardState extends State<VeroDashboard> {
 
   Future<void> _loadHist() async {
     try {
-      final h = await DBHelper.getMeds(widget.pond['id'] as int);
+      final h = await SupabaseRepository.getMeds(
+        widget.pond['id'] as String,
+      );
       if (!mounted) return;
       setState(() => historial = h);
-    } catch (_) {}
+    } catch (error) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('No se pudo cargar el historial: $error')),
+        );
+      });
+    }
   }
 
   void _procesarDato(String r) {
@@ -1327,7 +1624,7 @@ class _VeroDashboardState extends State<VeroDashboard> {
       final double? phV = ph != null ? double.tryParse(ph) : null;
       final double? ecV = ec != null ? double.tryParse(ec) : null;
       if (phV != null || ecV != null) {
-        await DBHelper.insertMed({
+        await SupabaseRepository.insertMed({
           'pondId': widget.pond['id'],
           'ph': phV,
           'ec': ecV,
@@ -1337,6 +1634,11 @@ class _VeroDashboardState extends State<VeroDashboard> {
         });
         await _loadHist();
       }
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('No se pudo guardar la medición: $error')),
+      );
     } finally {
       _saving = false;
     }
@@ -1344,7 +1646,7 @@ class _VeroDashboardState extends State<VeroDashboard> {
 
   bool get _estaConectado => widget.ble.estaConectado;
 
-  // ── Paso 0: verificar conexión y mostrar selector pH / EC ─────────────────
+  // ── Paso 0: verificar conexión y comenzar la medición EC ──────────────────
   void _mostrarSelectorMedicion() {
     if (!_estaConectado) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -1369,109 +1671,7 @@ class _VeroDashboardState extends State<VeroDashboard> {
       return;
     }
 
-    showDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: kNavyCard,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
-        title: const Row(children: [
-          Icon(Icons.biotech, color: kTeal, size: 22),
-          SizedBox(width: 10),
-          Text('¿Qué deseas medir?',
-              style: TextStyle(
-                  color: kWhite, fontSize: 16, fontWeight: FontWeight.bold)),
-        ]),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const SizedBox(height: 4),
-            // ── Opción pH ──────────────────────────────────────────────────
-            _opcionMedicion(
-              ctx: ctx,
-              icon: Icons.water_drop,
-              titulo: 'Medir pH',
-              subtitulo: 'Acidez / alcalinidad del agua',
-              color: kTeal,
-              onTap: () {
-                HapticFeedback.selectionClick();
-                Navigator.pop(ctx);
-                guiar(true);
-              },
-            ),
-            const SizedBox(height: 12),
-            // ── Opción EC ──────────────────────────────────────────────────
-            _opcionMedicion(
-              ctx: ctx,
-              icon: Icons.bolt,
-              titulo: 'Medir EC',
-              subtitulo: 'Conductividad eléctrica del agua',
-              color: const Color(0xFF7B4FE0),
-              onTap: () {
-                HapticFeedback.selectionClick();
-                Navigator.pop(ctx);
-                guiar(false);
-              },
-            ),
-          ],
-        ),
-        actionsPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-        actions: [
-          SizedBox(
-            width: double.infinity,
-            child: TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('Cancelar',
-                  style: TextStyle(color: Colors.white38)),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _opcionMedicion({
-    required BuildContext ctx,
-    required IconData icon,
-    required String titulo,
-    required String subtitulo,
-    required Color color,
-    required VoidCallback onTap,
-  }) {
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(16),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-        decoration: BoxDecoration(
-          color: color.withValues(alpha: 0.12),
-          borderRadius: BorderRadius.circular(16),
-          border: Border.all(color: color.withValues(alpha: 0.4), width: 1.5),
-        ),
-        child: Row(children: [
-          Container(
-            padding: const EdgeInsets.all(10),
-            decoration: BoxDecoration(
-                color: color.withValues(alpha: 0.2), shape: BoxShape.circle),
-            child: Icon(icon, color: color, size: 22),
-          ),
-          const SizedBox(width: 14),
-          Expanded(
-              child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                Text(titulo,
-                    style: TextStyle(
-                        color: color,
-                        fontWeight: FontWeight.bold,
-                        fontSize: 14)),
-                Text(subtitulo,
-                    style:
-                        const TextStyle(color: Colors.white54, fontSize: 11)),
-              ])),
-          Icon(Icons.chevron_right, color: color.withValues(alpha: 0.7)),
-        ]),
-      ),
-    );
+    guiar(false);
   }
 
   // ── Paso 1 → instrucciones → Paso 2 → medir → Paso 3 → resultado ──────────
@@ -1776,18 +1976,20 @@ class _VeroDashboardState extends State<VeroDashboard> {
       padding: const EdgeInsets.symmetric(horizontal: 12),
       child: Row(
         children: [
-          Expanded(
-              child: _valueCard(
-            icon: Icons.water_drop,
-            iconColor: kTeal,
-            label: 'pH',
-            rawValue: valorPH,
-            rangoColor: phColor,
-            rangoLabel: phLabel,
-            fontSize: 22,
-            isMidiendo: _midiendo && modo == 'PH',
-          )),
-          const SizedBox(width: 8),
+          if (_showPhMeasurementCard) ...[
+            Expanded(
+                child: _valueCard(
+              icon: Icons.water_drop,
+              iconColor: kTeal,
+              label: 'pH',
+              rawValue: valorPH,
+              rangoColor: phColor,
+              rangoLabel: phLabel,
+              fontSize: 22,
+              isMidiendo: _midiendo && modo == 'PH',
+            )),
+            const SizedBox(width: 8),
+          ],
           Expanded(
               child: _valueCard(
             icon: Icons.bolt,
@@ -1902,35 +2104,30 @@ class _VeroDashboardState extends State<VeroDashboard> {
   }
 
   Widget _buildChart() {
-    if (historial.length < 2) {
+    final ecHistory = historial.where((m) => m['ec'] != null).toList();
+    if (ecHistory.length < 2) {
       return Container(
         height: 80,
         alignment: Alignment.center,
-        child: Text('2+ mediciones para grafico ${widget.pond['pez']}',
-            style: const TextStyle(color: kTealLight, fontSize: 10)),
+        child: const Text(
+            'Se necesitan al menos 2 mediciones de EC para mostrar el gráfico',
+            style: TextStyle(color: kTealLight, fontSize: 10)),
       );
     }
-    final rev = historial.reversed.toList();
-    final List<FlSpot> phSpots = [];
+    final rev = ecHistory.reversed.toList();
     final List<FlSpot> ecSpots = [];
     final List<String> fechas = [];
 
     for (int i = 0; i < rev.length; i++) {
       final String fecha = rev[i]['fecha']?.toString() ?? '';
       fechas.add(fecha);
-      if (rev[i]['ph'] != null)
-        phSpots.add(FlSpot(i.toDouble(), (rev[i]['ph'] as num).toDouble()));
-      if (rev[i]['ec'] != null)
-        ecSpots.add(FlSpot(i.toDouble(), (rev[i]['ec'] as num).toDouble()));
+      ecSpots.add(FlSpot(i.toDouble(), (rev[i]['ec'] as num).toDouble()));
     }
 
-    final activeSpots = verGraficoPH ? phSpots : ecSpots;
-    final double minY = activeSpots.isEmpty
-        ? 0
-        : activeSpots.map((s) => s.y).reduce((a, b) => a < b ? a : b) * 0.95;
-    final double maxY = activeSpots.isEmpty
-        ? 14
-        : activeSpots.map((s) => s.y).reduce((a, b) => a > b ? a : b) * 1.05;
+    final double minY =
+        ecSpots.map((s) => s.y).reduce((a, b) => a < b ? a : b) * 0.95;
+    final double maxY =
+        ecSpots.map((s) => s.y).reduce((a, b) => a > b ? a : b) * 1.05;
 
     return Container(
       margin: const EdgeInsets.all(12),
@@ -1945,24 +2142,8 @@ class _VeroDashboardState extends State<VeroDashboard> {
             const Text('Historial de mediciones',
                 style: TextStyle(
                     color: kNavy, fontWeight: FontWeight.bold, fontSize: 13)),
-            Text('${historial.length} registros',
+            Text('${ecHistory.length} registros EC',
                 style: const TextStyle(color: kNavyDark, fontSize: 10)),
-          ]),
-          const SizedBox(height: 10),
-          Row(children: [
-            ChoiceChip(
-              label: const Text('pH', style: TextStyle(fontSize: 10)),
-              selected: verGraficoPH,
-              selectedColor: kTealLight,
-              onSelected: (_) => setState(() => verGraficoPH = true),
-            ),
-            const SizedBox(width: 8),
-            ChoiceChip(
-              label: const Text('EC (mS)', style: TextStyle(fontSize: 10)),
-              selected: !verGraficoPH,
-              selectedColor: kTealLight,
-              onSelected: (_) => setState(() => verGraficoPH = false),
-            ),
           ]),
           const SizedBox(height: 12),
           // ── Gráfico ─────────────────────────────────────────────────────
@@ -1988,7 +2169,7 @@ class _VeroDashboardState extends State<VeroDashboard> {
                       showTitles: true,
                       reservedSize: 34,
                       getTitlesWidget: (val, meta) => Text(
-                        val.toStringAsFixed(verGraficoPH ? 1 : 2),
+                        val.toStringAsFixed(2),
                         style: const TextStyle(color: kNavyDark, fontSize: 9),
                       ),
                     ),
@@ -2031,12 +2212,11 @@ class _VeroDashboardState extends State<VeroDashboard> {
                     tooltipBorderRadius: BorderRadius.circular(10),
                     getTooltipItems: (spots) => spots.map((s) {
                       final idx = s.x.toInt();
-                      final label = verGraficoPH ? 'pH' : 'EC';
                       final fechaStr = (idx >= 0 && idx < fechas.length)
                           ? _fmtFull(fechas[idx])
                           : '';
                       return LineTooltipItem(
-                        '$label: ${s.y.toStringAsFixed(verGraficoPH ? 2 : 3)}\n$fechaStr',
+                        'EC (mS/cm): ${s.y.toStringAsFixed(3)}\n$fechaStr',
                         const TextStyle(
                             color: kTeal,
                             fontWeight: FontWeight.bold,
@@ -2046,42 +2226,23 @@ class _VeroDashboardState extends State<VeroDashboard> {
                   ),
                 ),
                 lineBarsData: [
-                  if (verGraficoPH)
-                    LineChartBarData(
-                      spots: phSpots,
-                      isCurved: true,
-                      color: kTeal,
-                      barWidth: 3,
-                      dotData: FlDotData(
-                        show: true,
-                        getDotPainter: (s, _, __, ___) => FlDotCirclePainter(
-                          radius: 4,
-                          color: kTeal,
-                          strokeWidth: 2,
-                          strokeColor: kWhite,
-                        ),
+                  LineChartBarData(
+                    spots: ecSpots,
+                    isCurved: true,
+                    color: kNavy,
+                    barWidth: 3,
+                    dotData: FlDotData(
+                      show: true,
+                      getDotPainter: (s, _, __, ___) => FlDotCirclePainter(
+                        radius: 4,
+                        color: kNavy,
+                        strokeWidth: 2,
+                        strokeColor: kWhite,
                       ),
-                      belowBarData: BarAreaData(
-                          show: true, color: kTeal.withValues(alpha: 0.12)),
                     ),
-                  if (!verGraficoPH)
-                    LineChartBarData(
-                      spots: ecSpots,
-                      isCurved: true,
-                      color: kNavy,
-                      barWidth: 3,
-                      dotData: FlDotData(
-                        show: true,
-                        getDotPainter: (s, _, __, ___) => FlDotCirclePainter(
-                          radius: 4,
-                          color: kNavy,
-                          strokeWidth: 2,
-                          strokeColor: kWhite,
-                        ),
-                      ),
-                      belowBarData: BarAreaData(
-                          show: true, color: kNavy.withValues(alpha: 0.08)),
-                    ),
+                    belowBarData: BarAreaData(
+                        show: true, color: kNavy.withValues(alpha: 0.08)),
+                  ),
                 ],
               ),
             ),
@@ -2133,19 +2294,25 @@ class _VeroDashboardState extends State<VeroDashboard> {
                       child: CircularProgressIndicator(
                           strokeWidth: 2, color: kTeal))
                 else
-                  Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                    decoration: BoxDecoration(
-                        border: Border.all(
-                            color: reconectando ? Colors.orange : kTeal),
-                        borderRadius: BorderRadius.circular(20)),
-                    child: Text(widget.ble.estado,
+                  Flexible(
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 8, vertical: 3),
+                      decoration: BoxDecoration(
+                          border: Border.all(
+                              color: reconectando ? Colors.orange : kTeal),
+                          borderRadius: BorderRadius.circular(20)),
+                      child: Text(
+                        widget.ble.estado,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                         style: TextStyle(
                             fontSize: 8,
                             color: reconectando
                                 ? Colors.orange.shade200
-                                : kTealLight)),
+                                : kTealLight),
+                      ),
+                    ),
                   ),
               ]),
             ),
@@ -2232,7 +2399,10 @@ class _VeroDashboardState extends State<VeroDashboard> {
                       ),
                       const SizedBox(height: 12),
                       _buildChart(),
-                      ...historial.take(15).map((m) {
+                      ...historial
+                          .where((m) => m['ec'] != null)
+                          .take(15)
+                          .map((m) {
                         final String fecha = m['fecha']?.toString() ?? '';
                         String fechaFmt = fecha;
                         String horaFmt = '';
@@ -2243,7 +2413,6 @@ class _VeroDashboardState extends State<VeroDashboard> {
                           horaFmt =
                               '${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}:${dt.second.toString().padLeft(2, '0')}';
                         } catch (_) {}
-                        final bool esPH = m['ph'] != null;
                         return Container(
                           margin: const EdgeInsets.symmetric(
                               horizontal: 12, vertical: 3),
@@ -2263,17 +2432,13 @@ class _VeroDashboardState extends State<VeroDashboard> {
                               width: 36,
                               height: 36,
                               decoration: BoxDecoration(
-                                color: esPH ? kTealLight : kLight,
+                                color: kLight,
                                 borderRadius: BorderRadius.circular(10),
                               ),
-                              child: Icon(
-                                esPH ? Icons.water_drop : Icons.bolt,
-                                color: esPH ? kTeal : kNavy,
-                                size: 18,
-                              ),
+                              child: const Icon(Icons.bolt,
+                                  color: kNavy, size: 18),
                             ),
                             title: Text(
-                              'pH: ${m['ph']?.toStringAsFixed(2) ?? '--'}   '
                               'EC: ${m['ec']?.toStringAsFixed(3) ?? '--'}   '
                               'T: ${m['temp']?.toStringAsFixed(1) ?? '--'} °C',
                               style: const TextStyle(
@@ -2321,19 +2486,9 @@ class _VeroDashboardState extends State<VeroDashboard> {
       builder: (ctx) => _OptionsPanel(
         initialTabIndex: tabIndex,
         pond: widget.pond,
-        historial: historial,
+        user: widget.user,
+        historial: historial.where((m) => m['ec'] != null).toList(),
         estaConectado: _estaConectado,
-        onCalibPH: () {
-          Navigator.pop(ctx);
-          Navigator.push(
-              context,
-              MaterialPageRoute(
-                  builder: (_) => CalibrationWizardScreen(
-                      type: 'PH',
-                      pondName: widget.pond['nombre'] as String,
-                      dataStream: widget.ble.rawStream,
-                      onSend: widget.ble.enviar)));
-        },
         onCalibEC: () {
           Navigator.pop(ctx);
           Navigator.push(
@@ -2355,17 +2510,17 @@ class _VeroDashboardState extends State<VeroDashboard> {
 // ─────────────────────────────────────────────────────────────────────────────
 class _OptionsPanel extends StatelessWidget {
   final Map<String, dynamic> pond;
+  final Map<String, dynamic> user;
   final List<Map<String, dynamic>> historial;
   final bool estaConectado;
-  final VoidCallback onCalibPH;
   final VoidCallback onCalibEC;
   final int initialTabIndex;
 
   const _OptionsPanel({
     required this.pond,
+    required this.user,
     required this.historial,
     required this.estaConectado,
-    required this.onCalibPH,
     required this.onCalibEC,
     this.initialTabIndex = 0,
   });
@@ -2426,7 +2581,6 @@ class _OptionsPanel extends StatelessWidget {
   }
 
   String _genReporte() {
-    final ph = _stats('ph');
     final ec = _stats('ec');
     final tmp = _stats('temp');
     final now = DateTime.now();
@@ -2440,11 +2594,6 @@ class _OptionsPanel extends StatelessWidget {
    Especie:  ${pond['pez']} (${pond['cantidad']} peces)
    Registros: ${historial.length} mediciones
 ═══════════════════════════════════
-  pH
-    • Mínimo : ${ph['min']?.toStringAsFixed(2) ?? '--'}
-    • Máximo : ${ph['max']?.toStringAsFixed(2) ?? '--'}
-    • Promedio: ${ph['avg']?.toStringAsFixed(2) ?? '--'}
-
   Conductividad EC (mS/cm)
     • Mínimo : ${ec['min']?.toStringAsFixed(3) ?? '--'}
     • Máximo : ${ec['max']?.toStringAsFixed(3) ?? '--'}
@@ -2521,7 +2670,6 @@ Generado por VERO ION · UNAD
 
   @override
   Widget build(BuildContext context) {
-    final ph = _stats('ph');
     final ec = _stats('ec');
     final tmp = _stats('temp');
 
@@ -2622,8 +2770,6 @@ Generado por VERO ION · UNAD
                               ]),
                         ]),
                         const SizedBox(height: 16),
-                        _statCard(
-                            context, 'pH del agua', Icons.water_drop, ph, 'ph'),
                         _statCard(context, 'Conductividad EC (mS/cm)',
                             Icons.bolt, ec, 'ec'),
                         _statCard(context, 'Temperatura (°C)', Icons.thermostat,
@@ -2727,7 +2873,7 @@ Generado por VERO ION · UNAD
                             SizedBox(width: 10),
                             Expanded(
                               child: Text(
-                                'Para garantizar mediciones óptimas en el cultivo, calibra tus sondas de pH y EC usando soluciones estándar.',
+                                'Para garantizar mediciones óptimas en el cultivo, calibra tu sonda de EC usando una solución estándar.',
                                 style: TextStyle(
                                     color: Colors.white70,
                                     fontSize: 11,
@@ -2737,78 +2883,6 @@ Generado por VERO ION · UNAD
                           ]),
                         ),
                         const SizedBox(height: 16),
-
-                        // ── Card Calibrar pH ──────────────────────────────────
-                        Container(
-                          padding: const EdgeInsets.all(16),
-                          decoration: BoxDecoration(
-                            color: kNavyCard,
-                            borderRadius: BorderRadius.circular(20),
-                            border: Border.all(
-                                color: kTeal.withValues(alpha: 0.3),
-                                width: 1.5),
-                          ),
-                          child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Row(children: [
-                                  Container(
-                                    padding: const EdgeInsets.all(10),
-                                    decoration: BoxDecoration(
-                                        color: kTeal.withValues(alpha: 0.2),
-                                        shape: BoxShape.circle),
-                                    child: const Icon(Icons.water_drop,
-                                        color: kTeal, size: 22),
-                                  ),
-                                  const SizedBox(width: 12),
-                                  const Expanded(
-                                    child: Column(
-                                        crossAxisAlignment:
-                                            CrossAxisAlignment.start,
-                                        children: [
-                                          Text('Sonda de pH',
-                                              style: TextStyle(
-                                                  color: kWhite,
-                                                  fontWeight: FontWeight.bold,
-                                                  fontSize: 15)),
-                                          Text(
-                                              'Soluciones buffer pH 4.0 / 7.0 / 10.0',
-                                              style: TextStyle(
-                                                  color: Colors.white54,
-                                                  fontSize: 11)),
-                                        ]),
-                                  ),
-                                ]),
-                                const SizedBox(height: 14),
-                                SizedBox(
-                                  width: double.infinity,
-                                  child: ElevatedButton.icon(
-                                    style: ElevatedButton.styleFrom(
-                                      backgroundColor: estaConectado
-                                          ? kTeal
-                                          : Colors.white10,
-                                      foregroundColor: estaConectado
-                                          ? kWhite
-                                          : Colors.white38,
-                                      padding: const EdgeInsets.symmetric(
-                                          vertical: 14),
-                                      shape: RoundedRectangleBorder(
-                                          borderRadius:
-                                              BorderRadius.circular(14)),
-                                    ),
-                                    icon: const Icon(Icons.play_arrow_rounded,
-                                        size: 20),
-                                    label: const Text(
-                                        'Iniciar Calibración de pH',
-                                        style: TextStyle(
-                                            fontWeight: FontWeight.bold,
-                                            fontSize: 13)),
-                                    onPressed: estaConectado ? onCalibPH : null,
-                                  ),
-                                ),
-                              ]),
-                        ),
-                        const SizedBox(height: 14),
 
                         // ── Card Calibrar EC ──────────────────────────────────
                         Container(
@@ -3020,7 +3094,14 @@ Generado por VERO ION · UNAD
                                     fontWeight: FontWeight.bold, fontSize: 13)),
                             onPressed: () async {
                               try {
-                                final data = await DBHelper.exportAllData();
+                                final userId = user['id'] as String;
+                                final profile =
+                                    await SupabaseRepository.getProfile(userId);
+                                final data =
+                                    await SupabaseRepository.exportAllData(
+                                  userId,
+                                  profile,
+                                );
                                 final filePath =
                                     await DBHelper.saveBackupFile(data);
                                 if (context.mounted) {
@@ -3156,7 +3237,10 @@ Generado por VERO ION · UNAD
                         if (!jsonData.containsKey('meds'))
                           throw Exception(
                               'Archivo no válido – falta clave "meds"');
-                        final res = await DBHelper.importData(jsonData);
+                        final res = await SupabaseRepository.importData(
+                          jsonData,
+                          user['id'] as String,
+                        );
                         if (ctx.mounted) {
                           Navigator.pop(dCtx);
                           ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(
@@ -3170,7 +3254,7 @@ Generado por VERO ION · UNAD
                               const SizedBox(width: 10),
                               Expanded(
                                   child: Text(
-                                '✅ Importado: ${res.users} usuarios · ${res.ponds} estanques · ${res.meds} mediciones',
+                                '✅ Importado en tu cuenta: ${res.ponds} estanques · ${res.meds} mediciones',
                                 style: const TextStyle(
                                     fontWeight: FontWeight.bold, fontSize: 12),
                               )),
